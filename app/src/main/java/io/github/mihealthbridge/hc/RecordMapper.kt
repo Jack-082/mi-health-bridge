@@ -65,7 +65,21 @@ class RecordMapper(
      * steps key 的 value 含 steps/distance/calories；calories key 的总量更准，优先使用。
      * 每天一条记录，调用方必须保证拉取窗口覆盖整天，否则会被部分数据覆盖。
      */
-    fun dailyActivity(stepItems: List<MiItem>, calorieItems: List<MiItem>): List<Record> {
+    /**
+     * 云端同一时段常有两份数据：手环（sid 为设备号）和小米运动健康生成的 hlth.gen（多为手机计步）。
+     * 直接相加会重复计算，所以同一分钟两边都有时只取手环的；手环没覆盖到的分钟仍保留 hlth.gen 的。
+     */
+    fun preferBand(items: List<MiItem>): List<MiItem> {
+        val bandMinutes = HashSet<Long>()
+        for (it in items) if (!isGenerated(it)) it.time?.let { t -> bandMinutes += t / 60 }
+        return items.filter { !isGenerated(it) || (it.time?.let { t -> t / 60 !in bandMinutes } ?: false) }
+    }
+
+    private fun isGenerated(item: MiItem) = item.sid?.startsWith("hlth.gen") == true
+
+    fun dailyActivity(rawStepItems: List<MiItem>, rawCalorieItems: List<MiItem>): List<Record> {
+        val stepItems = preferBand(rawStepItems)
+        val calorieItems = preferBand(rawCalorieItems)
         class Acc(val offset: ZoneOffset) {
             var steps = 0L; var distance = 0.0; var kcal = 0.0; var kcalOverride: Double? = null
             var lastSec = 0L
