@@ -150,7 +150,38 @@ class RecordMapper(
 
     // ---------------- 睡眠 ----------------
 
-    private class SleepCandidate(val item: MiItem, val startSec: Long, val endSec: Long)
+    private class SleepCandidate(val item: MiItem, val startSec: Long, val endSec: Long) {
+        val duration get() = endSec - startSec
+
+        /**
+         * 分期完整度：3 = 有 REM 或清醒；2 = 有深睡/浅睡；1 = 只有未分类分期；0 = 没有分期。
+         * 同一晚手环（含 REM/清醒）与小米运动健康生成的 hlth.gen 条目（只有深浅睡或未分类）会重叠。
+         */
+        val detail: Int by lazy {
+            val states = HashSet<Long>()
+            item.value.optJSONArray("items")?.let { arr ->
+                for (i in 0 until arr.length()) arr.optJSONObject(i)?.optLongOrNull("state")?.let { states += it }
+            }
+            when {
+                4L in states || 5L in states -> 3
+                2L in states || 3L in states -> 2
+                states.isNotEmpty() -> 1
+                else -> 0
+            }
+        }
+    }
+
+    /**
+     * 重叠的两条里选哪条：分期更完整的优先（但时长不能不到对方的 70%，避免选中半截记录），
+     * 否则 time 较新的优先，再否则时长较长的优先。返回 true 表示选 [a]。
+     */
+    private fun preferSleep(a: SleepCandidate, b: SleepCandidate): Boolean {
+        if (a.detail != b.detail) {
+            val (rich, poor) = if (a.detail > b.detail) a to b else b to a
+            if (rich.duration * 10 >= poor.duration * 7) return rich === a
+        }
+        return compareValuesBy(a, b, { it.item.time ?: 0L }, { it.duration }) >= 0
+    }
 
     private fun sleepBounds(item: MiItem): SleepCandidate? {
         val v = item.value
@@ -162,8 +193,8 @@ class RecordMapper(
     /**
      * 返回睡眠记录 + 睡眠期间平均呼吸频率。
      *
-     * 云端同一晚可能返回多条互相重叠的条目（例如未睡完时上传的半截记录和完整记录），
-     * 重叠时只保留 time 较新的一条（相同则保留时长较长的），并通过 [log] 记录下来。
+     * 云端同一晚可能返回多条互相重叠的条目（手环记录与小米运动健康生成的 hlth.gen 记录、
+     * 未睡完时上传的半截记录与完整记录等），重叠时只保留一条（规则见 [preferSleep]），并通过 [log] 记录下来。
      */
     fun sleep(items: List<MiItem>, log: (String) -> Unit = {}): List<Record> {
         val kept = ArrayList<SleepCandidate>()
@@ -173,9 +204,9 @@ class RecordMapper(
                 kept += c
                 continue
             }
-            val cNewer = compareValuesBy(c, prev, { it.item.time ?: 0L }, { it.endSec - it.startSec }) >= 0
-            val (win, lose) = if (cNewer) c to prev else prev to c
-            log("睡眠去重：${span(lose)} 与 ${span(win)} 重叠，保留 time=${win.item.time}，丢弃 time=${lose.item.time}")
+            val (win, lose) = if (preferSleep(c, prev)) c to prev else prev to c
+            log("睡眠去重：${span(lose)} 与 ${span(win)} 重叠，保留 ${win.item.sid} time=${win.item.time}（分期等级 ${win.detail}），" +
+                "丢弃 ${lose.item.sid} time=${lose.item.time}（分期等级 ${lose.detail}）")
             kept[kept.lastIndex] = win
         }
 
